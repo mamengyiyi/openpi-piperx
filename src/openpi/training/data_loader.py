@@ -5,11 +5,14 @@ import os
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
+import av
 import jax
 import jax.numpy as jnp
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+from lerobot.common.datasets import video_utils as lerobot_video_utils
 import numpy as np
 import torch
+import torchvision
 
 import openpi.models.model as _model
 import openpi.training.config as _config
@@ -17,6 +20,79 @@ from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
+
+
+def _patch_lerobot_video_timestamp_offset() -> None:
+    """Teach the torchvision decoder to handle episode videos with non-zero stream start times."""
+
+    if getattr(lerobot_video_utils.decode_video_frames_torchvision, "__name__", "") == "_decode_with_start_time_offset":
+        return
+
+    def _decode_with_start_time_offset(
+        video_path, timestamps, tolerance_s, backend="pyav", log_loaded_timestamps=False
+    ):
+        video_path = str(video_path)
+        start_offset_s = 0.0
+
+        container = av.open(video_path)
+        try:
+            stream = container.streams.video[0]
+            if stream.start_time is not None and stream.time_base is not None:
+                start_offset_s = float(stream.start_time * stream.time_base)
+        finally:
+            container.close()
+
+        keyframes_only = False
+        torchvision.set_video_backend(backend)
+        if backend == "pyav":
+            keyframes_only = True
+
+        reader = torchvision.io.VideoReader(video_path, "video")
+        first_ts = min(timestamps) + start_offset_s
+        last_ts = max(timestamps) + start_offset_s
+        reader.seek(first_ts, keyframes_only=keyframes_only)
+
+        loaded_frames = []
+        loaded_ts = []
+        for frame in reader:
+            current_ts_abs = frame["pts"]
+            current_ts = current_ts_abs - start_offset_s
+            if log_loaded_timestamps:
+                logging.info(f"frame loaded at timestamp={current_ts:.4f}")
+            loaded_frames.append(frame["data"])
+            loaded_ts.append(current_ts)
+            if current_ts_abs >= last_ts:
+                break
+
+        if backend == "pyav":
+            reader.container.close()
+
+        reader = None
+        query_ts = torch.tensor(timestamps)
+        loaded_ts = torch.tensor(loaded_ts)
+        dist = torch.cdist(query_ts[:, None], loaded_ts[:, None], p=1)
+        min_, argmin_ = dist.min(1)
+
+        is_within_tol = min_ < tolerance_s
+        assert is_within_tol.all(), (
+            f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
+            "It means that the closest frame that can be loaded from the video is too far away in time."
+            "This might be due to synchronization issues with timestamps during data collection."
+            "To be safe, we advise to ignore this item during training."
+            f"\nqueried timestamps: {query_ts}"
+            f"\nloaded timestamps: {loaded_ts}"
+            f"\nvideo: {video_path}"
+            f"\nbackend: {backend}"
+            f"\nstart_offset_s: {start_offset_s}"
+        )
+
+        closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_])
+        return closest_frames.type(torch.float32) / 255
+
+    lerobot_video_utils.decode_video_frames_torchvision = _decode_with_start_time_offset
+
+
+_patch_lerobot_video_timestamp_offset()
 
 
 class Dataset(Protocol[T_co]):
@@ -143,6 +219,8 @@ def create_torch_dataset(
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
+        # torchcodec is installed but needs system libavutil; PyAV works without ffmpeg CLI.
+        video_backend="pyav",
     )
 
     if data_config.prompt_from_task:

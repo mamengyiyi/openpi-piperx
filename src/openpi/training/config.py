@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.piperx_policy as piperx_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -352,6 +353,73 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotPiperXDataConfig(DataConfigFactory):
+    """Data config for PiperX ToolKit LeRobot datasets.
+
+    Expected LeRobot keys:
+    - observation.images.front
+    - optional observation.images.left_wrist
+    - optional observation.images.right_wrist
+    - observation.state
+    - action
+    """
+
+    action_dim: int = 14
+    has_left_wrist: bool = True
+    has_right_wrist: bool = True
+    default_prompt: str | None = None
+    use_delta_joint_actions: bool = False
+
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_structure = {
+            "observation/image": "observation.images.front",
+            "observation/state": "observation.state",
+            "actions": "action",
+            "prompt": "prompt",
+        }
+        if self.has_left_wrist:
+            repack_structure["observation/left_wrist_image"] = "observation.images.left_wrist"
+        if self.has_right_wrist:
+            repack_structure["observation/right_wrist_image"] = "observation.images.right_wrist"
+
+        repack_transform = _transforms.Group(inputs=[_transforms.RepackTransform(repack_structure)])
+        data_transforms = _transforms.Group(
+            inputs=[
+                piperx_policy.PiperXInputs(
+                    model_type=model_config.model_type,
+                    has_left_wrist=self.has_left_wrist,
+                    has_right_wrist=self.has_right_wrist,
+                )
+            ],
+            outputs=[piperx_policy.PiperXOutputs(action_dim=self.action_dim)],
+        )
+
+        if self.use_delta_joint_actions:
+            if self.action_dim == 7:
+                delta_action_mask = _transforms.make_bool_mask(6, -1)
+            elif self.action_dim == 14:
+                delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            else:
+                raise ValueError(f"Unsupported PiperX action_dim for delta actions: {self.action_dim}")
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
         )
 
 
@@ -760,6 +828,90 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+    ),
+    #
+    # Fine-tuning PiperX configs.
+    #
+    TrainConfig(
+        name="pi05_piperx_single_lf",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotPiperXDataConfig(
+            repo_id="mamengyiyi/piperx_lf_single",
+            action_dim=7,
+            has_left_wrist=True,
+            has_right_wrist=False,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/root/data/my/piperx/openpi_cache/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=20_000,
+        save_interval=1000,
+        keep_period=5000,
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_piperx_bimanual_lf",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False),
+        data=LeRobotPiperXDataConfig(
+            repo_id="mamengyiyi/piperx_lf_bimanual",
+            action_dim=14,
+            has_left_wrist=True,
+            has_right_wrist=True,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/root/data/my/piperx/openpi_cache/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=30_000,
+        save_interval=1000,
+        keep_period=5000,
+        wandb_enabled=True,
+    ),
+    TrainConfig(
+        name="pi05_piperx_bimanual_fold_towel_20260527",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=60, discrete_state_input=True),
+        data=LeRobotPiperXDataConfig(
+            repo_id="ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456_rebuilt",
+            action_dim=14,
+            has_left_wrist=True,
+            has_right_wrist=True,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0, weight_decay=0.01),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/root/data/my/piperx/openpi_cache/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=30_000,
+        save_interval=1000,
+        keep_period=5000,
+        wandb_enabled=False,
     ),
     #
     # Fine-tuning Aloha configs.
