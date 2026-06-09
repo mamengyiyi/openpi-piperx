@@ -63,7 +63,7 @@ SCALAR_FEATURES: dict[str, tuple[str, str]] = {
     "piperx.sample_weight": ("float32", "sample_weight"),
     "piperx.value": ("float32", "value"),
     "piperx.advantage": ("float32", "advantage"),
-    "piperx.indicator": ("bool", "indicator"),
+    "piperx.indicator": ("int64", "indicator"),
     "piperx.episode_success": ("int64", "episode_success"),
     "piperx.source_tag": ("int64", "source_tag"),
     "piperx.original_episode_index": ("int64", "original_episode_index"),
@@ -708,7 +708,7 @@ def _prepare_output_frame(
     out["piperx.sample_weight"] = np.full(n, float(segment.sample_weight), dtype=np.float32)
     out["piperx.value"] = np.full(n, float(segment.value), dtype=np.float32)
     out["piperx.advantage"] = np.full(n, float(segment.advantage), dtype=np.float32)
-    out["piperx.indicator"] = np.full(n, bool(segment.indicator), dtype=bool)
+    out["piperx.indicator"] = np.full(n, 1 if segment.indicator else 0, dtype=np.int64)
     out["piperx.episode_success"] = np.full(n, int(segment.success), dtype=np.int64)
     out["piperx.source_tag"] = np.full(n, source_tag_id, dtype=np.int64)
     out["piperx.original_episode_index"] = np.full(n, int(segment.episode_index), dtype=np.int64)
@@ -900,7 +900,15 @@ def write_segments(segments: Sequence[Segment], clean_config: CleanConfig, write
                     work_root / "data" / "chunk-000" / f"episode_{global_ep:06d}.parquet",
                 )
                 f_ep.write(
-                    json.dumps({"episode_index": global_ep, "tasks": list(tasks), "length": len(out)}, ensure_ascii=False)
+                    json.dumps(
+                        {
+                            "episode_index": global_ep,
+                            "tasks": list(tasks),
+                            "length": len(out),
+                            "episode_success": int(segment.success),
+                        },
+                        ensure_ascii=False,
+                    )
                     + "\n"
                 )
                 f_stats.write(

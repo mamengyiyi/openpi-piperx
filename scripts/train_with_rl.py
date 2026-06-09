@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Train OpenPI with a lightweight Evo-RL-style value head.
+"""OpenPI implementation of the Evo-RL value/inference/ACP policy loop.
 
-This entry point does not modify ``scripts/train.py`` or the core OpenPI
-dataloader. It adds a metadata-preserving dataloader and a small value function
-over the normalized robot state, then supports three stages:
+This script is intentionally separate from ``scripts/train.py``. It implements
+the Evo-RL stages for OpenPI/PiperX:
 
-* value: train only V(s) from ``piperx.value`` targets.
-* policy: freeze V(s), update OpenPI with advantage-weighted BC.
-* joint: train V(s) and the OpenPI policy together.
+1. ``value-train``: train a value model from episode success/failure targets.
+2. ``value-infer``: write per-frame value, value_target, advantage, and
+   integer ACP indicator columns back into the LeRobot dataset.
+3. ``policy-train``: train OpenPI with Advantage-Conditioned Prompting (ACP):
+   ``<task>\\nAdvantage: positive`` or ``<task>\\nAdvantage: negative``.
 
-The policy checkpoint saved by this script is the normal OpenPI checkpoint, so it
-can still be served by the existing deployment path. The value head is saved in
-``<checkpoint_dir>/rl_value`` and is only needed for later RL-style rounds.
+The value model uses the frozen OpenPI prefix encoder as the visual-language
+backbone and trains a categorical value head over the same normalized value
+range used by Evo-RL/Pistar06, [-1, 0] by default.
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ import dataclasses
 import functools
 import json
 import logging
+import os
 import platform
+import random
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -33,7 +36,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import tqdm_loggable.auto as tqdm
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+import tqdm
+import tqdm_loggable.auto as tqdm_loggable
 import wandb
 
 import openpi.models.model as _model
@@ -50,38 +58,59 @@ import openpi.transforms as _transforms
 import train as base_train
 
 
-Stage = Literal["value", "policy", "joint"]
-AdvantageSource = Literal["dataset", "target-minus-value", "positive-target-minus-value"]
-ActorWeightMode = Literal["bc", "awr", "evorl", "iql-lite", "conservative"]
+DEFAULT_LEROBOT_HOME = Path("/root/data/my/piperx/lerobot_datasets")
+ACP_POSITIVE_TAG = "Advantage: positive"
+ACP_NEGATIVE_TAG = "Advantage: negative"
+
+Stage = Literal["value-train", "value-infer", "policy-train"]
 TrainingMode = Literal["full", "lora", "action-expert-lora"]
 
 
-RL_METADATA_DEFAULTS: dict[str, tuple[str, float | bool]] = {
-    "sample_weight": ("piperx.sample_weight", 1.0),
-    "value": ("piperx.value", 0.0),
-    "advantage": ("piperx.advantage", 0.0),
-    "indicator": ("piperx.indicator", True),
-    "episode_success": ("piperx.episode_success", 255.0),
-    "control_source": ("piperx.control_source", 0.0),
-}
+@dataclasses.dataclass(frozen=True)
+class EpisodeTargetInfo:
+    episode_index: int
+    task_index: int
+    length: int
+    success: bool
 
 
 @dataclasses.dataclass(frozen=True)
-class RLConfig:
-    stage: Stage = "joint"
-    actor_weight_mode: ActorWeightMode = "evorl"
-    advantage_source: AdvantageSource = "dataset"
-    advantage_temperature: float = 0.35
-    max_actor_weight: float = 8.0
-    min_actor_weight: float = 0.0
-    value_loss_coef: float = 1.0
-    actor_loss_coef: float = 1.0
+class ValueConfig:
+    stage: Stage
+    num_bins: int = 101
+    bin_min: float = -1.0
+    bin_max: float = 0.0
+    c_fail_coef: float = 1.0
+    default_success: Literal["success", "failure"] = "failure"
+    n_step: int = 50
+    positive_ratio: float = 0.3
+    force_intervention_positive: bool = True
     value_lr: float = 1e-4
     value_weight_decay: float = 1e-4
-    value_hidden_dims: tuple[int, ...] = (256, 256)
+    value_hidden_dims: tuple[int, ...] = (512, 512)
     value_grad_clip_norm: float = 1.0
-    use_indicator_gate: bool = True
-    normalize_actor_weights: bool = True
+    value_loss_weight_field: str = "piperx.sample_weight"
+    value_field: str = "piperx.value"
+    value_target_field: str = "piperx.value_target"
+    advantage_field: str = "piperx.advantage"
+    indicator_field: str = "piperx.indicator"
+    intervention_field: str = "piperx.control_source"
+    acp_enabled: bool = True
+    acp_dropout_prob: float = 0.0
+    policy_sample_weight_field: str | None = None
+
+
+@dataclasses.dataclass
+class AnnotationCache:
+    root: Path
+    max_index: int
+    value_targets: np.ndarray
+    values: np.ndarray
+    advantages: np.ndarray
+    indicators: np.ndarray
+    sample_weights: np.ndarray
+    episode_success: np.ndarray
+    control_source: np.ndarray
 
 
 def _parse_hidden_dims(text: str) -> tuple[int, ...]:
@@ -90,24 +119,264 @@ def _parse_hidden_dims(text: str) -> tuple[int, ...]:
     return tuple(int(part.strip()) for part in text.split(",") if part.strip())
 
 
-class RLMetadataDataset(_data_loader.Dataset):
-    """OpenPI transformed dataset that preserves RL side-channel metadata."""
+def _repo_root(repo_id: str) -> Path:
+    path = Path(repo_id).expanduser()
+    if path.exists():
+        return path.resolve()
+    return (Path(os.environ.get("HF_LEROBOT_HOME", DEFAULT_LEROBOT_HOME)) / repo_id).resolve()
 
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    path.write_text(json.dumps(value, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _read_episodes(root: Path) -> list[dict[str, Any]]:
+    path = root / "meta" / "episodes.jsonl"
+    if path.is_file():
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    parquet_files = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    if parquet_files:
+        return pd.concat([pd.read_parquet(p) for p in parquet_files], ignore_index=True).to_dict("records")
+    raise FileNotFoundError(f"Missing episodes metadata under {root / 'meta'}")
+
+
+def _read_episode_df(root: Path, info: dict[str, Any], episode_index: int) -> tuple[Path, pd.DataFrame]:
+    chunk = episode_index // int(info.get("chunks_size", 1000))
+    template = info.get("data_path", "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet")
+    path = root / template.format(episode_chunk=chunk, episode_index=episode_index)
+    if not path.is_file():
+        matches = sorted((root / "data").rglob(f"episode_{episode_index:06d}.parquet"))
+        if not matches:
+            raise FileNotFoundError(path)
+        path = matches[0]
+    return path, pd.read_parquet(path)
+
+
+def _success_to_bool(value: Any, default_success: str) -> bool:
+    if value is None:
+        return default_success == "success"
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"success", "succeeded", "true", "1"}:
+            return True
+        if lowered in {"failure", "failed", "false", "0"}:
+            return False
+        return default_success == "success"
+    try:
+        ivalue = int(value)
+    except Exception:
+        return default_success == "success"
+    if ivalue == 1:
+        return True
+    if ivalue == 0:
+        return False
+    return default_success == "success"
+
+
+def _episode_success(row: dict[str, Any], df: pd.DataFrame, default_success: str) -> bool:
+    for key in ("episode_success", "success", "piperx.episode_success"):
+        if key in row:
+            return _success_to_bool(row[key], default_success)
+    for key in ("piperx.episode_success", "episode_success", "success"):
+        if key in df.columns and len(df):
+            return _success_to_bool(df[key].iloc[-1], default_success)
+    return default_success == "success"
+
+
+def _frame_scalar(df: pd.DataFrame, key: str, default: float, dtype: Any) -> np.ndarray:
+    if key in df.columns:
+        values = np.asarray(df[key].to_numpy(), dtype=dtype)
+        if values.ndim > 1:
+            values = values.reshape(values.shape[0], -1)[:, 0]
+        return values
+    return np.full(len(df), default, dtype=dtype)
+
+
+def compute_normalized_value_targets(
+    episode_indices: np.ndarray,
+    frame_indices: np.ndarray,
+    episode_info: dict[int, EpisodeTargetInfo],
+    task_max_lengths: dict[int, int],
+    c_fail_coef: float,
+    *,
+    clip_min: float,
+    clip_max: float,
+) -> np.ndarray:
+    targets = np.zeros(episode_indices.shape[0], dtype=np.float32)
+    for i in range(episode_indices.shape[0]):
+        ep_idx = int(episode_indices[i])
+        ep = episode_info[ep_idx]
+        task_max = int(task_max_lengths[ep.task_index])
+        c_fail = float(task_max) * float(c_fail_coef)
+        remaining_steps = ep.length - int(frame_indices[i]) - 1
+        g = -float(remaining_steps)
+        if not ep.success:
+            g -= c_fail
+        targets[i] = np.clip(g / (float(task_max) + c_fail), clip_min, clip_max)
+    return targets
+
+
+def compute_dense_rewards_from_targets(
+    targets: np.ndarray,
+    episode_indices: np.ndarray,
+    frame_indices: np.ndarray,
+) -> np.ndarray:
+    rewards = np.zeros_like(targets, dtype=np.float32)
+    n = int(targets.shape[0])
+    for i in range(n):
+        same_next = (
+            i + 1 < n
+            and episode_indices[i + 1] == episode_indices[i]
+            and frame_indices[i + 1] == frame_indices[i] + 1
+        )
+        rewards[i] = float(targets[i] - targets[i + 1]) if same_next else float(targets[i])
+    return rewards
+
+
+def compute_n_step_advantages(
+    rewards: np.ndarray,
+    values: np.ndarray,
+    episode_indices: np.ndarray,
+    frame_indices: np.ndarray,
+    n_step: int,
+) -> np.ndarray:
+    advantages = np.zeros_like(rewards, dtype=np.float32)
+    n = int(rewards.shape[0])
+    for i in range(n):
+        ep_i = episode_indices[i]
+        start_frame = frame_indices[i]
+        discounted_sum = 0.0
+        j = i
+        steps = 0
+        while steps < n_step and j < n:
+            if episode_indices[j] != ep_i or frame_indices[j] != start_frame + steps:
+                break
+            discounted_sum += float(rewards[j])
+            steps += 1
+            j += 1
+        bootstrap = 0.0
+        if steps == n_step and j < n and episode_indices[j] == ep_i and frame_indices[j] == start_frame + n_step:
+            bootstrap = float(values[j])
+        advantages[i] = float(discounted_sum + bootstrap - values[i])
+    return advantages
+
+
+def compute_task_thresholds(task_indices: np.ndarray, advantages: np.ndarray, positive_ratio: float) -> dict[int, float]:
+    thresholds: dict[int, float] = {}
+    quantile = 1.0 - float(positive_ratio)
+    for task_idx in np.unique(task_indices):
+        task_adv = advantages[task_indices == task_idx]
+        thresholds[int(task_idx)] = float(np.quantile(task_adv, quantile)) if task_adv.size else float("inf")
+    return thresholds
+
+
+def binarize_advantages(
+    task_indices: np.ndarray,
+    advantages: np.ndarray,
+    thresholds: dict[int, float],
+    interventions: np.ndarray,
+    force_intervention_positive: bool,
+) -> np.ndarray:
+    indicators = np.zeros_like(advantages, dtype=np.int64)
+    for i, advantage in enumerate(advantages):
+        indicators[i] = 1 if float(advantage) >= thresholds[int(task_indices[i])] else 0
+    if force_intervention_positive:
+        indicators[np.asarray(interventions).astype(np.float32) > 0.5] = 1
+    return indicators
+
+
+def build_annotation_cache(repo_id: str, value_config: ValueConfig) -> AnnotationCache:
+    root = _repo_root(repo_id)
+    info = _read_json(root / "meta" / "info.json")
+    episodes = _read_episodes(root)
+
+    dfs: list[pd.DataFrame] = []
+    episode_info: dict[int, EpisodeTargetInfo] = {}
+    task_max_lengths: dict[int, int] = {}
+    for row in episodes:
+        ep_idx = int(row["episode_index"])
+        _, df = _read_episode_df(root, info, ep_idx)
+        if "task_index" in df.columns and len(df):
+            task_index = int(np.asarray(df["task_index"].iloc[0]).reshape(-1)[0])
+        else:
+            task_index = int(row.get("task_index", 0))
+        length = int(row.get("length", len(df)))
+        success = _episode_success(row, df, value_config.default_success)
+        episode_info[ep_idx] = EpisodeTargetInfo(ep_idx, task_index, length, success)
+        task_max_lengths[task_index] = max(task_max_lengths.get(task_index, 0), length)
+        dfs.append(df)
+
+    frames = pd.concat(dfs, ignore_index=True).sort_values(["episode_index", "frame_index"])
+    absolute_indices = np.asarray(frames["index"], dtype=np.int64)
+    max_index = int(np.max(absolute_indices))
+    episode_indices = np.asarray(frames["episode_index"], dtype=np.int64)
+    frame_indices = np.asarray(frames["frame_index"], dtype=np.int64)
+
+    targets = compute_normalized_value_targets(
+        episode_indices,
+        frame_indices,
+        episode_info,
+        task_max_lengths,
+        value_config.c_fail_coef,
+        clip_min=value_config.bin_min,
+        clip_max=value_config.bin_max,
+    )
+
+    cache = AnnotationCache(
+        root=root,
+        max_index=max_index,
+        value_targets=np.zeros(max_index + 1, dtype=np.float32),
+        values=np.zeros(max_index + 1, dtype=np.float32),
+        advantages=np.zeros(max_index + 1, dtype=np.float32),
+        indicators=np.ones(max_index + 1, dtype=np.int64),
+        sample_weights=np.ones(max_index + 1, dtype=np.float32),
+        episode_success=np.full(max_index + 1, 255, dtype=np.float32),
+        control_source=np.zeros(max_index + 1, dtype=np.float32),
+    )
+    cache.value_targets[absolute_indices] = targets
+    cache.values[absolute_indices] = _frame_scalar(frames, value_config.value_field, 0.0, np.float32)
+    cache.advantages[absolute_indices] = _frame_scalar(frames, value_config.advantage_field, 0.0, np.float32)
+    cache.indicators[absolute_indices] = _frame_scalar(frames, value_config.indicator_field, 1, np.int64)
+    cache.sample_weights[absolute_indices] = _frame_scalar(frames, value_config.value_loss_weight_field, 1.0, np.float32)
+    cache.episode_success[absolute_indices] = _frame_scalar(frames, "piperx.episode_success", 255.0, np.float32)
+    cache.control_source[absolute_indices] = _frame_scalar(frames, value_config.intervention_field, 0.0, np.float32)
+    return cache
+
+
+def _build_acp_task(task: str | np.ndarray | bytes, indicator: int) -> np.ndarray:
+    if isinstance(task, np.ndarray):
+        task = str(task.item()) if task.shape == () else str(task.tolist())
+    if isinstance(task, bytes):
+        task = task.decode("utf-8")
+    base = str(task)
+    tag = ACP_POSITIVE_TAG if int(indicator) == 1 else ACP_NEGATIVE_TAG
+    return np.asarray(f"{base}\n{tag}")
+
+
+class RLDataset(_data_loader.Dataset):
     def __init__(
         self,
         data_config: _config.DataConfig,
         action_horizon: int,
         model_config: _model.BaseModelConfig,
+        value_config: ValueConfig,
         *,
+        acp_prompt: bool,
         skip_norm_stats: bool = False,
     ):
         self._raw_dataset = _data_loader.create_torch_dataset(data_config, action_horizon, model_config)
+        self._cache = build_annotation_cache(data_config.repo_id, value_config)
+        self._value_config = value_config
+        self._acp_prompt = acp_prompt
+        self._rng = random.Random(0)
         norm_stats = {}
         if data_config.repo_id != "fake" and not skip_norm_stats:
             if data_config.norm_stats is None:
-                raise ValueError(
-                    "Normalization stats not found. Run scripts/compute_norm_stats.py before train_with_rl.py."
-                )
+                raise ValueError("Normalization stats not found. Run scripts/compute_norm_stats.py first.")
             norm_stats = data_config.norm_stats
         self._transform = _transforms.compose(
             [
@@ -121,30 +390,37 @@ class RLMetadataDataset(_data_loader.Dataset):
     def __len__(self) -> int:
         return len(self._raw_dataset)
 
+    def _index_of(self, raw: dict[str, Any], fallback: int) -> int:
+        if "index" not in raw:
+            return fallback
+        return int(np.asarray(raw["index"]).reshape(-1)[0])
+
     def __getitem__(self, index) -> dict[str, Any]:
-        raw = self._raw_dataset[index]
-        rl = self._extract_metadata(raw)
+        raw = dict(self._raw_dataset[index])
+        abs_index = self._index_of(raw, int(index))
+        indicator = int(self._cache.indicators[abs_index]) if abs_index <= self._cache.max_index else 1
+        if self._acp_prompt and self._value_config.acp_enabled:
+            if self._value_config.acp_dropout_prob <= 0 or self._rng.random() >= self._value_config.acp_dropout_prob:
+                if "prompt" in raw:
+                    raw["prompt"] = _build_acp_task(raw["prompt"], indicator)
+                elif "task" in raw:
+                    raw["task"] = _build_acp_task(raw["task"], indicator)
+        rl = {
+            "index": np.asarray([abs_index], dtype=np.int64),
+            "value_target": np.asarray([self._cache.value_targets[abs_index]], dtype=np.float32),
+            "value": np.asarray([self._cache.values[abs_index]], dtype=np.float32),
+            "advantage": np.asarray([self._cache.advantages[abs_index]], dtype=np.float32),
+            "indicator": np.asarray([indicator], dtype=np.int64),
+            "sample_weight": np.asarray([self._cache.sample_weights[abs_index]], dtype=np.float32),
+            "episode_success": np.asarray([self._cache.episode_success[abs_index]], dtype=np.float32),
+        }
         transformed = self._transform(raw)
         transformed["rl"] = rl
         return transformed
 
-    @staticmethod
-    def _extract_metadata(raw: dict[str, Any]) -> dict[str, np.ndarray]:
-        rl: dict[str, np.ndarray] = {}
-        for out_key, (raw_key, default) in RL_METADATA_DEFAULTS.items():
-            if raw_key in raw:
-                value = np.asarray(raw[raw_key])
-                if value.shape == ():
-                    value = value.reshape(1)
-                rl[out_key] = value.astype(np.float32 if out_key != "indicator" else bool)
-            else:
-                dtype = bool if out_key == "indicator" else np.float32
-                rl[out_key] = np.asarray([default], dtype=dtype)
-        return rl
-
 
 class RLDataLoader:
-    def __init__(self, data_config: _config.DataConfig, loader: _data_loader.TorchDataLoader):
+    def __init__(self, data_config: _config.DataConfig, loader: Any):
         self._data_config = data_config
         self._loader = loader
 
@@ -157,24 +433,18 @@ class RLDataLoader:
 
 def create_rl_data_loader(
     config: _config.TrainConfig,
+    value_config: ValueConfig,
     *,
     sharding_: jax.sharding.Sharding | None = None,
     shuffle: bool = False,
     num_batches: int | None = None,
-    skip_norm_stats: bool = False,
+    acp_prompt: bool = False,
 ) -> RLDataLoader:
     data_config = config.data.create(config.assets_dirs, config.model)
-    logging.info("data_config: %s", data_config)
-    dataset = RLMetadataDataset(
-        data_config,
-        config.model.action_horizon,
-        config.model,
-        skip_norm_stats=skip_norm_stats,
-    )
-    local_batch_size = config.batch_size // jax.process_count()
+    dataset = RLDataset(data_config, config.model.action_horizon, config.model, value_config, acp_prompt=acp_prompt)
     loader = _data_loader.TorchDataLoader(
         dataset,
-        local_batch_size=local_batch_size,
+        local_batch_size=config.batch_size // jax.process_count(),
         sharding=sharding_,
         shuffle=shuffle,
         num_batches=num_batches,
@@ -185,258 +455,190 @@ def create_rl_data_loader(
     return RLDataLoader(data_config, loader)
 
 
-def init_value_params(rng: at.KeyArrayLike, input_dim: int, hidden_dims: Sequence[int]) -> dict[str, dict[str, at.Array]]:
-    dims = [int(input_dim), *[int(x) for x in hidden_dims], 1]
-    params: dict[str, dict[str, at.Array]] = {}
+def create_infer_dataset(config: _config.TrainConfig, value_config: ValueConfig) -> tuple[_config.DataConfig, RLDataset]:
+    data_config = config.data.create(config.assets_dirs, config.model)
+    return data_config, RLDataset(
+        data_config,
+        config.model.action_horizon,
+        config.model,
+        value_config,
+        acp_prompt=False,
+    )
+
+
+def init_value_params(rng: at.KeyArrayLike, input_dim: int, hidden_dims: Sequence[int], num_bins: int) -> dict[str, dict[str, at.Array]]:
+    dims = [int(input_dim), *[int(x) for x in hidden_dims], int(num_bins)]
     keys = jax.random.split(rng, len(dims) - 1)
+    params: dict[str, dict[str, at.Array]] = {}
     for i, (din, dout, key) in enumerate(zip(dims[:-1], dims[1:], keys, strict=True)):
-        scale = np.sqrt(2.0 / max(1, din))
         params[f"layer_{i}"] = {
-            "w": jax.random.normal(key, (din, dout), dtype=jnp.float32) * scale,
+            "w": jax.random.normal(key, (din, dout), dtype=jnp.float32) * np.sqrt(2.0 / max(1, din)),
             "b": jnp.zeros((dout,), dtype=jnp.float32),
         }
     return params
 
 
-def value_apply(params: dict[str, dict[str, at.Array]], state: at.Array) -> at.Array:
-    x = jnp.asarray(state, dtype=jnp.float32)
+def value_head(params: dict[str, dict[str, at.Array]], features: at.Array) -> at.Array:
+    x = jnp.asarray(features, dtype=jnp.float32)
     layers = sorted(params)
-    for layer_name in layers[:-1]:
-        layer = params[layer_name]
+    for name in layers[:-1]:
+        layer = params[name]
         x = jax.nn.gelu(x @ layer["w"] + layer["b"])
     last = params[layers[-1]]
-    return jnp.squeeze(x @ last["w"] + last["b"], axis=-1)
+    return x @ last["w"] + last["b"]
 
 
-def create_value_tx(rl_config: RLConfig) -> optax.GradientTransformation:
-    return optax.chain(
-        optax.clip_by_global_norm(rl_config.value_grad_clip_norm),
-        optax.adamw(rl_config.value_lr, weight_decay=rl_config.value_weight_decay),
-    )
+def bin_centers(value_config: ValueConfig) -> at.Array:
+    return jnp.linspace(value_config.bin_min, value_config.bin_max, value_config.num_bins, dtype=jnp.float32)
 
 
-def _rl_scalar(rl: dict[str, at.Array], name: str, batch_size: int, default: float) -> at.Array:
-    value = rl.get(name)
-    if value is None:
-        return jnp.full((batch_size,), default, dtype=jnp.float32)
-    value = jnp.asarray(value)
-    if value.ndim == 0:
-        return jnp.full((batch_size,), value, dtype=jnp.float32)
-    return jnp.asarray(value.reshape((batch_size, -1))[:, 0], dtype=jnp.float32)
+def expected_value(logits: at.Array, centers: at.Array) -> at.Array:
+    return jnp.sum(jax.nn.softmax(logits, axis=-1) * centers, axis=-1)
 
 
-def _weighted_mean(values: at.Array, weights: at.Array, eps: float = 1e-6) -> at.Array:
-    weights = jnp.asarray(weights, dtype=values.dtype)
-    if values.ndim > weights.ndim:
-        weights = weights.reshape(weights.shape + (1,) * (values.ndim - weights.ndim))
-    return jnp.sum(values * weights) / jnp.maximum(jnp.sum(weights), eps)
+def project_values_to_bins(values: at.Array, centers: at.Array) -> at.Array:
+    values = jnp.clip(values, centers[0], centers[-1])
+    step = centers[1] - centers[0]
+    scaled = (values - centers[0]) / step
+    low = jnp.floor(scaled).astype(jnp.int32)
+    high = jnp.clip(low + 1, 0, centers.shape[0] - 1)
+    high_weight = jnp.clip(scaled - low.astype(jnp.float32), 0.0, 1.0)
+    low_weight = 1.0 - high_weight
+    target = jnp.zeros((values.shape[0], centers.shape[0]), dtype=jnp.float32)
+    target = target.at[jnp.arange(values.shape[0]), low].add(low_weight)
+    target = target.at[jnp.arange(values.shape[0]), high].add(high_weight)
+    return target
 
 
-def _advantage_from_source(
-    rl_config: RLConfig,
-    value_target: at.Array,
-    value_pred: at.Array,
-    dataset_advantage: at.Array,
-) -> at.Array:
-    if rl_config.advantage_source == "dataset":
-        return dataset_advantage
-    advantage = value_target - jax.lax.stop_gradient(value_pred)
-    if rl_config.advantage_source == "positive-target-minus-value":
-        return jnp.maximum(advantage, 0.0)
-    return advantage
+def prefix_features(model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, *, train: bool) -> at.Array:
+    observation = _model.preprocess_observation(rng, observation, train=train)
+    if not hasattr(model, "embed_prefix"):
+        raise TypeError("train_with_rl.py currently requires a Pi0/Pi05 model with embed_prefix().")
+    tokens, mask, _ = model.embed_prefix(observation)
+    mask_f = mask.astype(tokens.dtype)
+    denom = jnp.maximum(jnp.sum(mask_f, axis=1, keepdims=True), 1.0)
+    return jnp.sum(tokens * mask_f[..., None], axis=1) / denom
 
 
-def _actor_weights(
-    rl_config: RLConfig,
-    sample_weight: at.Array,
-    advantage: at.Array,
-    indicator: at.Array,
-    episode_success: at.Array,
-) -> at.Array:
-    temp = max(rl_config.advantage_temperature, 1e-6)
-    clipped_advantage = jnp.clip(advantage, -8.0, 8.0)
-    if rl_config.actor_weight_mode == "bc":
-        weights = jnp.ones_like(sample_weight)
-    elif rl_config.actor_weight_mode == "awr":
-        weights = jnp.exp(clipped_advantage / temp)
-    elif rl_config.actor_weight_mode == "evorl":
-        weights = (1.0 + indicator.astype(jnp.float32)) * jnp.exp(jnp.maximum(clipped_advantage, 0.0) / temp)
-    elif rl_config.actor_weight_mode == "iql-lite":
-        weights = jnp.exp(jnp.maximum(clipped_advantage, 0.0) / temp)
-    elif rl_config.actor_weight_mode == "conservative":
-        success_bonus = jnp.where(episode_success == 1, 1.0, 0.25)
-        weights = jnp.maximum(indicator.astype(jnp.float32), success_bonus)
-    else:
-        raise ValueError(f"Unknown actor weight mode: {rl_config.actor_weight_mode}")
-    weights = weights * sample_weight
-    if rl_config.use_indicator_gate:
-        weights = weights * jnp.maximum(indicator.astype(jnp.float32), 0.05)
-    weights = jnp.clip(weights, rl_config.min_actor_weight, rl_config.max_actor_weight)
-    if rl_config.normalize_actor_weights:
-        weights = weights / jnp.maximum(jnp.mean(weights), 1e-6)
-    return weights
-
-
-def _value_loss(
+def value_loss_fn(
+    model: _model.BaseModel,
     value_params: dict[str, dict[str, at.Array]],
+    value_config: ValueConfig,
+    rng: at.KeyArrayLike,
     observation: _model.Observation,
     rl: dict[str, at.Array],
 ) -> tuple[at.Array, dict[str, at.Array]]:
-    batch_size = observation.state.shape[0]
-    sample_weight = _rl_scalar(rl, "sample_weight", batch_size, 1.0)
-    target = _rl_scalar(rl, "value", batch_size, 0.0)
-    pred = value_apply(value_params, observation.state)
-    loss = _weighted_mean(jnp.square(pred - target), sample_weight)
+    model.eval()
+    features = prefix_features(model, rng, observation, train=True)
+    logits = value_head(value_params, features)
+    centers = bin_centers(value_config)
+    target_values = jnp.asarray(rl["value_target"]).reshape((logits.shape[0], -1))[:, 0]
+    soft_target = project_values_to_bins(target_values, centers)
+    per_sample = -jnp.sum(soft_target * jax.nn.log_softmax(logits, axis=-1), axis=-1)
+    weights = jnp.asarray(rl["sample_weight"]).reshape((logits.shape[0], -1))[:, 0]
+    loss = jnp.sum(per_sample * weights) / jnp.maximum(jnp.sum(weights), 1e-6)
+    pred = expected_value(logits, centers)
     return loss, {
         "value_loss": loss,
         "value_pred_mean": jnp.mean(pred),
-        "value_target_mean": jnp.mean(target),
-        "value_abs_error": jnp.mean(jnp.abs(pred - target)),
+        "value_target_mean": jnp.mean(target_values),
+        "value_abs_error": jnp.mean(jnp.abs(pred - target_values)),
     }
 
 
-def train_with_rl_step(
+def value_train_step(
     config: _config.TrainConfig,
-    rl_config: RLConfig,
+    value_config: ValueConfig,
     value_tx: optax.GradientTransformation,
     rng: at.KeyArrayLike,
     policy_state: training_utils.TrainState,
     value_params: dict[str, dict[str, at.Array]],
     value_opt_state: optax.OptState,
     batch: dict[str, Any],
-) -> tuple[training_utils.TrainState, dict[str, dict[str, at.Array]], optax.OptState, dict[str, at.Array]]:
+) -> tuple[dict[str, dict[str, at.Array]], optax.OptState, dict[str, at.Array]]:
+    observation = _model.Observation.from_dict(batch)
+    model = nnx.merge(policy_state.model_def, policy_state.params)
+    train_rng = jax.random.fold_in(rng, policy_state.step)
+
+    def loss_only(params):
+        return value_loss_fn(model, params, value_config, train_rng, observation, batch["rl"])
+
+    (loss, info), grads = jax.value_and_grad(loss_only, has_aux=True)(value_params)
+    updates, new_opt_state = value_tx.update(grads, value_opt_state, value_params)
+    new_value_params = optax.apply_updates(value_params, updates)
+    info["loss"] = loss
+    info["value_grad_norm"] = optax.global_norm(grads)
+    return new_value_params, new_opt_state, info
+
+
+def policy_train_step(
+    config: _config.TrainConfig,
+    rng: at.KeyArrayLike,
+    state: training_utils.TrainState,
+    batch: dict[str, Any],
+    sample_weight_field: str | None,
+) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
     observation = _model.Observation.from_dict(batch)
     actions = batch["actions"]
-    rl = batch["rl"]
+    model = nnx.merge(state.model_def, state.params)
+    model.train()
 
-    info: dict[str, at.Array] = {}
-    new_policy_state = policy_state
-    new_value_params = value_params
-    new_value_opt_state = value_opt_state
+    def loss_fn(model: _model.BaseModel, rng: at.KeyArrayLike):
+        chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+        per_sample = jnp.mean(chunked_loss, axis=-1)
+        if sample_weight_field is None:
+            return jnp.mean(per_sample), {"policy_loss": jnp.mean(per_sample), "actor_weight_mean": jnp.asarray(1.0)}
+        key = "sample_weight" if sample_weight_field == "piperx.sample_weight" else sample_weight_field
+        weights = jnp.asarray(batch["rl"].get(key, batch["rl"]["sample_weight"])).reshape((per_sample.shape[0], -1))[:, 0]
+        loss = jnp.sum(per_sample * weights) / jnp.maximum(jnp.sum(weights), 1e-6)
+        return loss, {"policy_loss": loss, "actor_weight_mean": jnp.mean(weights)}
 
-    if rl_config.stage in ("value", "joint"):
-        (value_loss, value_info), value_grads = jax.value_and_grad(_value_loss, has_aux=True)(
-            value_params, observation, rl
+    train_rng = jax.random.fold_in(rng, state.step)
+    diff_state = nnx.DiffState(0, config.trainable_filter)
+    (loss, info), grads = nnx.value_and_grad(loss_fn, argnums=diff_state, has_aux=True)(model, train_rng)
+    params = state.params.filter(config.trainable_filter)
+    updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
+    new_params = optax.apply_updates(params, updates)
+    nnx.update(model, new_params)
+    full_params = nnx.state(model)
+    new_state = dataclasses.replace(state, step=state.step + 1, params=full_params, opt_state=new_opt_state)
+    if state.ema_decay is not None:
+        new_state = dataclasses.replace(
+            new_state,
+            ema_params=jax.tree.map(lambda old, new: state.ema_decay * old + (1 - state.ema_decay) * new, state.ema_params, full_params),
         )
-        updates, new_value_opt_state = value_tx.update(value_grads, value_opt_state, value_params)
-        new_value_params = optax.apply_updates(value_params, updates)
-        info.update(value_info)
-        info["value_grad_norm"] = optax.global_norm(value_grads)
-    else:
-        value_loss, value_info = _value_loss(value_params, observation, rl)
-        info.update(value_info)
-        info["value_grad_norm"] = jnp.asarray(0.0, dtype=jnp.float32)
-
-    if rl_config.stage in ("policy", "joint"):
-        model = nnx.merge(policy_state.model_def, policy_state.params)
-        model.train()
-
-        def policy_loss_fn(model: _model.BaseModel, rng: at.KeyArrayLike):
-            chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-            per_sample_loss = jnp.mean(chunked_loss, axis=-1)
-            batch_size = per_sample_loss.shape[0]
-            sample_weight = _rl_scalar(rl, "sample_weight", batch_size, 1.0)
-            value_target = _rl_scalar(rl, "value", batch_size, 0.0)
-            dataset_advantage = _rl_scalar(rl, "advantage", batch_size, 0.0)
-            indicator = _rl_scalar(rl, "indicator", batch_size, 1.0) > 0.5
-            episode_success = _rl_scalar(rl, "episode_success", batch_size, 255.0)
-            value_pred = value_apply(new_value_params, observation.state)
-            advantage = _advantage_from_source(rl_config, value_target, value_pred, dataset_advantage)
-            actor_weight = _actor_weights(
-                rl_config,
-                sample_weight,
-                advantage,
-                indicator,
-                episode_success,
-            )
-            policy_loss = _weighted_mean(per_sample_loss, actor_weight)
-            return rl_config.actor_loss_coef * policy_loss, {
-                "policy_loss": policy_loss,
-                "flow_loss_unweighted": jnp.mean(per_sample_loss),
-                "actor_weight_mean": jnp.mean(actor_weight),
-                "actor_weight_max": jnp.max(actor_weight),
-                "advantage_mean": jnp.mean(advantage),
-                "indicator_frac": jnp.mean(indicator.astype(jnp.float32)),
-            }
-
-        train_rng = jax.random.fold_in(rng, policy_state.step)
-        diff_state = nnx.DiffState(0, config.trainable_filter)
-        (policy_objective, policy_info), grads = nnx.value_and_grad(policy_loss_fn, argnums=diff_state, has_aux=True)(
-            model, train_rng
-        )
-        params = policy_state.params.filter(config.trainable_filter)
-        updates, new_opt_state = policy_state.tx.update(grads, policy_state.opt_state, params)
-        new_params = optax.apply_updates(params, updates)
-        nnx.update(model, new_params)
-        full_params = nnx.state(model)
-        new_policy_state = dataclasses.replace(
-            policy_state, step=policy_state.step + 1, params=full_params, opt_state=new_opt_state
-        )
-        if policy_state.ema_decay is not None:
-            new_policy_state = dataclasses.replace(
-                new_policy_state,
-                ema_params=jax.tree.map(
-                    lambda old, new: policy_state.ema_decay * old + (1 - policy_state.ema_decay) * new,
-                    policy_state.ema_params,
-                    full_params,
-                ),
-            )
-        kernel_params = nnx.state(
-            model,
-            nnx.All(
-                nnx.Param,
-                nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
-                lambda _, x: x.value.ndim > 1,
-            ),
-        )
-        info.update(policy_info)
-        info["policy_objective"] = policy_objective
-        info["policy_grad_norm"] = optax.global_norm(grads)
-        info["param_norm"] = optax.global_norm(kernel_params)
-    else:
-        info.update(
-            {
-                "policy_loss": jnp.asarray(0.0, dtype=jnp.float32),
-                "flow_loss_unweighted": jnp.asarray(0.0, dtype=jnp.float32),
-                "actor_weight_mean": jnp.asarray(0.0, dtype=jnp.float32),
-                "actor_weight_max": jnp.asarray(0.0, dtype=jnp.float32),
-                "advantage_mean": jnp.asarray(0.0, dtype=jnp.float32),
-                "indicator_frac": jnp.asarray(0.0, dtype=jnp.float32),
-                "policy_objective": jnp.asarray(0.0, dtype=jnp.float32),
-                "policy_grad_norm": jnp.asarray(0.0, dtype=jnp.float32),
-                "param_norm": jnp.asarray(0.0, dtype=jnp.float32),
-            }
-        )
-
-    info["loss"] = rl_config.actor_loss_coef * info["policy_loss"] + rl_config.value_loss_coef * value_loss
-    return new_policy_state, new_value_params, new_value_opt_state, info
+    kernels = nnx.state(
+        model,
+        nnx.All(
+            nnx.Param,
+            nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
+            lambda _, x: x.value.ndim > 1,
+        ),
+    )
+    info["loss"] = loss
+    info["policy_grad_norm"] = optax.global_norm(grads)
+    info["param_norm"] = optax.global_norm(kernels)
+    return new_state, info
 
 
 def _flatten_np(params: dict[str, Any]) -> dict[str, np.ndarray]:
-    flat = traverse_util.flatten_dict(jax.device_get(params), sep="/")
-    return {key: np.asarray(value) for key, value in flat.items()}
+    return {k: np.asarray(v) for k, v in traverse_util.flatten_dict(jax.device_get(params), sep="/").items()}
 
 
-def save_value_checkpoint(value_dir: Path, step: int, value_params: dict[str, Any], rl_config: RLConfig) -> None:
+def save_value_checkpoint(value_dir: Path, step: int, value_params: dict[str, Any], value_config: ValueConfig) -> None:
     value_dir.mkdir(parents=True, exist_ok=True)
     tmp = value_dir / f"value_{step:08d}.tmp.npz"
     dst = value_dir / f"value_{step:08d}.npz"
     np.savez(tmp, **_flatten_np(value_params))
     tmp.replace(dst)
-    (value_dir / "latest.txt").write_text(str(dst.name), encoding="utf-8")
-    (value_dir / "config.json").write_text(json.dumps(dataclasses.asdict(rl_config), indent=2) + "\n", encoding="utf-8")
+    (value_dir / "latest.txt").write_text(dst.name, encoding="utf-8")
+    (value_dir / "config.json").write_text(json.dumps(dataclasses.asdict(value_config), indent=2) + "\n", encoding="utf-8")
 
 
 def load_value_checkpoint(path: Path, template: dict[str, Any]) -> dict[str, Any]:
     if path.is_dir():
         latest = path / "latest.txt"
-        if latest.is_file():
-            path = path / latest.read_text(encoding="utf-8").strip()
-        else:
-            candidates = sorted(path.glob("value_*.npz"))
-            if not candidates:
-                raise FileNotFoundError(f"No value_*.npz under {path}")
-            path = candidates[-1]
+        path = path / latest.read_text(encoding="utf-8").strip() if latest.is_file() else sorted(path.glob("value_*.npz"))[-1]
     loaded = dict(np.load(path))
     flat_template = traverse_util.flatten_dict(template, sep="/")
     flat_out = {}
@@ -447,30 +649,107 @@ def load_value_checkpoint(path: Path, template: dict[str, Any]) -> dict[str, Any
     return traverse_util.unflatten_dict(flat_out, sep="/")
 
 
+def _update_info_features(root: Path, value_config: ValueConfig) -> None:
+    info_path = root / "meta" / "info.json"
+    info = _read_json(info_path)
+    features = dict(info.get("features", {}))
+    for key, dtype in [
+        (value_config.value_field, "float32"),
+        (value_config.value_target_field, "float32"),
+        (value_config.advantage_field, "float32"),
+        (value_config.indicator_field, "int64"),
+    ]:
+        features[key] = {"dtype": dtype, "shape": [1], "names": None}
+    info["features"] = features
+    _write_json(info_path, info)
+
+
+def write_value_annotations(repo_id: str, value_config: ValueConfig, values_by_index: np.ndarray) -> dict[str, Any]:
+    cache = build_annotation_cache(repo_id, value_config)
+    root = cache.root
+    info = _read_json(root / "meta" / "info.json")
+    episodes = _read_episodes(root)
+
+    rows: list[pd.DataFrame] = []
+    episode_paths: list[tuple[Path, pd.DataFrame]] = []
+    for row in episodes:
+        path, df = _read_episode_df(root, info, int(row["episode_index"]))
+        rows.append(df[["index", "episode_index", "frame_index", "task_index"]].copy())
+        episode_paths.append((path, df))
+    frames = pd.concat(rows, ignore_index=True).sort_values(["episode_index", "frame_index"])
+    absolute_indices = np.asarray(frames["index"], dtype=np.int64)
+    episode_indices = np.asarray(frames["episode_index"], dtype=np.int64)
+    frame_indices = np.asarray(frames["frame_index"], dtype=np.int64)
+    task_indices = np.asarray(frames["task_index"], dtype=np.int64)
+
+    predicted_values = values_by_index[absolute_indices].astype(np.float32)
+    value_targets = cache.value_targets[absolute_indices].astype(np.float32)
+    rewards = compute_dense_rewards_from_targets(value_targets, episode_indices, frame_indices)
+    advantages = compute_n_step_advantages(rewards, predicted_values, episode_indices, frame_indices, value_config.n_step)
+    thresholds = compute_task_thresholds(task_indices, advantages, value_config.positive_ratio)
+    interventions = cache.control_source[absolute_indices]
+    indicators = binarize_advantages(
+        task_indices,
+        advantages,
+        thresholds,
+        interventions,
+        value_config.force_intervention_positive,
+    )
+
+    lookup = {
+        value_config.value_field: (predicted_values, pa.float32()),
+        value_config.value_target_field: (value_targets, pa.float32()),
+        value_config.advantage_field: (advantages.astype(np.float32), pa.float32()),
+        value_config.indicator_field: (indicators.astype(np.int64), pa.int64()),
+    }
+    max_index = int(np.max(absolute_indices))
+    tables: dict[str, np.ndarray] = {}
+    for key, (values, _) in lookup.items():
+        arr = np.zeros(max_index + 1, dtype=values.dtype)
+        arr[absolute_indices] = values
+        tables[key] = arr
+
+    for path, df in tqdm.tqdm(episode_paths, desc="write value annotations"):
+        idx = np.asarray(df["index"], dtype=np.int64)
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        for key, (_, pa_type) in lookup.items():
+            values = tables[key][idx]
+            array = pa.array(values, type=pa_type)
+            if key in table.schema.names:
+                table = table.set_column(table.schema.names.index(key), key, array)
+            else:
+                table = table.append_column(key, array)
+        pq.write_table(table, path)
+    _update_info_features(root, value_config)
+    return {
+        "num_frames": int(len(absolute_indices)),
+        "value_min": float(np.min(predicted_values)),
+        "value_max": float(np.max(predicted_values)),
+        "value_mean": float(np.mean(predicted_values)),
+        "advantage_mean": float(np.mean(advantages)),
+        "indicator_positive_ratio": float(np.mean(indicators.astype(np.float32))),
+        "thresholds": {int(k): float(v) for k, v in thresholds.items()},
+    }
+
+
 def _build_config(args: argparse.Namespace) -> _config.TrainConfig:
     config = _config.get_config(args.config_name)
-    data = dataclasses.replace(config.data, repo_id=args.repo_id) if args.repo_id else config.data
+    data = dataclasses.replace(config.data, repo_id=args.repo_id)
     model = config.model
     freeze_filter = config.freeze_filter
     ema_decay = config.ema_decay
     if args.training_mode != "full":
         if not isinstance(model, pi0_config.Pi0Config):
-            raise TypeError("LoRA training modes are currently implemented for Pi0Config/Pi05 only.")
+            raise TypeError("LoRA training modes require Pi0Config/Pi05.")
         if args.training_mode == "lora":
-            model = dataclasses.replace(
-                model,
-                paligemma_variant="gemma_2b_lora",
-                action_expert_variant="gemma_300m_lora",
-            )
+            model = dataclasses.replace(model, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora")
         else:
             model = dataclasses.replace(model, action_expert_variant="gemma_300m_lora")
         freeze_filter = model.get_freeze_filter()
         ema_decay = None
-
     weight_loader = config.weight_loader
     if args.weight_loader_path:
         weight_loader = _weight_loaders.CheckpointWeightLoader(args.weight_loader_path)
-
     return dataclasses.replace(
         config,
         exp_name=args.exp_name,
@@ -491,46 +770,159 @@ def _build_config(args: argparse.Namespace) -> _config.TrainConfig:
         wandb_enabled=args.wandb_enabled,
         freeze_filter=freeze_filter,
         ema_decay=ema_decay,
+        seed=args.seed,
     )
 
 
-def _init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool) -> None:
-    if not enabled:
+def _init_wandb(config: _config.TrainConfig, *, resuming: bool) -> None:
+    if not config.wandb_enabled:
         wandb.init(mode="disabled")
         return
     config.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     if resuming and (config.checkpoint_dir / "wandb_id.txt").is_file():
-        run_id = (config.checkpoint_dir / "wandb_id.txt").read_text().strip()
-        wandb.init(id=run_id, resume="must", project=config.project_name)
+        wandb.init(id=(config.checkpoint_dir / "wandb_id.txt").read_text().strip(), resume="must", project=config.project_name)
     else:
         wandb.init(name=config.exp_name, config=dataclasses.asdict(config), project=config.project_name)
         (config.checkpoint_dir / "wandb_id.txt").write_text(wandb.run.id)
 
 
+def infer_prefix_dim(policy_state: training_utils.TrainState, batch: dict[str, Any]) -> int:
+    model = nnx.merge(policy_state.model_def, policy_state.params)
+    obs = _model.Observation.from_dict(batch)
+    features = prefix_features(model, jax.random.key(0), obs, train=False)
+    return int(features.shape[-1])
+
+
+def run_value_train(config: _config.TrainConfig, value_config: ValueConfig) -> None:
+    rng = jax.random.key(config.seed)
+    train_rng, init_rng, value_rng = jax.random.split(rng, 3)
+    mesh = sharding.make_mesh(config.fsdp_devices)
+    data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    data_loader = create_rl_data_loader(config, value_config, sharding_=data_sharding, shuffle=True)
+    data_iter = iter(data_loader)
+    batch = next(data_iter)
+    policy_state, policy_sharding = base_train.init_train_state(config, init_rng, mesh, resume=False)
+    feature_dim = infer_prefix_dim(policy_state, batch)
+    value_params = init_value_params(value_rng, feature_dim, value_config.value_hidden_dims, value_config.num_bins)
+    if config.resume and (config.checkpoint_dir / "value_model").exists():
+        value_params = load_value_checkpoint(config.checkpoint_dir / "value_model", value_params)
+    value_tx = optax.chain(
+        optax.clip_by_global_norm(value_config.value_grad_clip_norm),
+        optax.adamw(value_config.value_lr, weight_decay=value_config.value_weight_decay),
+    )
+    value_opt_state = value_tx.init(value_params)
+    step_fn = jax.jit(
+        functools.partial(value_train_step, config, value_config, value_tx),
+        in_shardings=(replicated, policy_sharding, replicated, replicated, data_sharding),
+        out_shardings=(replicated, replicated, replicated),
+        donate_argnums=(2, 3),
+    )
+    pbar = tqdm_loggable.tqdm(range(config.num_train_steps), total=config.num_train_steps, dynamic_ncols=True)
+    infos = []
+    for step in pbar:
+        with sharding.set_mesh(mesh):
+            value_params, value_opt_state, info = step_fn(train_rng, policy_state, value_params, value_opt_state, batch)
+        infos.append(info)
+        if step % config.log_interval == 0:
+            reduced = jax.device_get(jax.tree.map(jnp.mean, common_utils.stack_forest(infos)))
+            logging.info("Step %d: %s", step, ", ".join(f"{k}={v:.4f}" for k, v in reduced.items()))
+            wandb.log(reduced, step=step)
+            infos = []
+        if (step % config.save_interval == 0 and step > 0) or step == config.num_train_steps - 1:
+            save_value_checkpoint(config.checkpoint_dir / "value_model", step, value_params, value_config)
+        batch = next(data_iter)
+
+
+def run_value_infer(config: _config.TrainConfig, value_config: ValueConfig, value_checkpoint: str) -> None:
+    mesh = sharding.make_mesh(config.fsdp_devices)
+    data_config, dataset = create_infer_dataset(config, value_config)
+    torch_loader = torch.utils.data.DataLoader(
+        dataset,
+        batch_size=config.batch_size,
+        shuffle=False,
+        num_workers=config.num_workers,
+        collate_fn=_data_loader._collate_fn,  # noqa: SLF001
+        drop_last=False,
+    )
+    policy_state, _ = base_train.init_train_state(config, jax.random.key(config.seed), mesh, resume=False)
+    first_batch = next(iter(torch_loader))
+    feature_dim = infer_prefix_dim(policy_state, first_batch)
+    value_params = init_value_params(jax.random.key(config.seed + 1), feature_dim, value_config.value_hidden_dims, value_config.num_bins)
+    value_params = load_value_checkpoint(Path(value_checkpoint).expanduser(), value_params)
+
+    @jax.jit
+    def predict(policy_state, value_params, batch):
+        model = nnx.merge(policy_state.model_def, policy_state.params)
+        obs = _model.Observation.from_dict(batch)
+        logits = value_head(value_params, prefix_features(model, jax.random.key(0), obs, train=False))
+        return expected_value(logits, bin_centers(value_config))
+
+    cache = build_annotation_cache(config.data.repo_id, value_config)
+    predictions = np.full(cache.max_index + 1, np.nan, dtype=np.float32)
+    for batch in tqdm.tqdm(torch_loader, desc="value inference"):
+        vals = np.asarray(jax.device_get(predict(policy_state, value_params, batch)), dtype=np.float32)
+        idx = np.asarray(batch["rl"]["index"]).reshape(-1).astype(np.int64)
+        predictions[idx] = vals
+    missing = np.isnan(predictions[: cache.max_index + 1])
+    if np.any(missing):
+        fill = cache.value_targets[missing]
+        predictions[missing] = fill
+        logging.warning("Filled %d missing value predictions with value targets.", int(np.sum(missing)))
+    result = write_value_annotations(config.data.repo_id, value_config, predictions)
+    out = config.checkpoint_dir / "value_infer_result.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    logging.info("Value inference result: %s", result)
+
+
+def run_policy_train(config: _config.TrainConfig, value_config: ValueConfig) -> None:
+    rng = jax.random.key(config.seed)
+    train_rng, init_rng = jax.random.split(rng)
+    mesh = sharding.make_mesh(config.fsdp_devices)
+    data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
+        config.checkpoint_dir, keep_period=config.keep_period, overwrite=config.overwrite, resume=config.resume
+    )
+    _init_wandb(config, resuming=resuming)
+    data_loader = create_rl_data_loader(config, value_config, sharding_=data_sharding, shuffle=True, acp_prompt=True)
+    data_iter = iter(data_loader)
+    batch = next(data_iter)
+    policy_state, policy_sharding = base_train.init_train_state(config, init_rng, mesh, resume=resuming)
+    if resuming:
+        policy_state = _checkpoints.restore_state(checkpoint_manager, policy_state, data_loader)
+    step_fn = jax.jit(
+        functools.partial(policy_train_step, config, sample_weight_field=value_config.policy_sample_weight_field),
+        in_shardings=(replicated, policy_sharding, data_sharding),
+        out_shardings=(policy_sharding, replicated),
+        donate_argnums=(1,),
+    )
+    start_step = int(policy_state.step)
+    pbar = tqdm_loggable.tqdm(range(start_step, config.num_train_steps), initial=start_step, total=config.num_train_steps, dynamic_ncols=True)
+    infos = []
+    for step in pbar:
+        with sharding.set_mesh(mesh):
+            policy_state, info = step_fn(train_rng, policy_state, batch)
+        infos.append(info)
+        if step % config.log_interval == 0:
+            reduced = jax.device_get(jax.tree.map(jnp.mean, common_utils.stack_forest(infos)))
+            logging.info("Step %d: %s", step, ", ".join(f"{k}={v:.4f}" for k, v in reduced.items()))
+            wandb.log(reduced, step=step)
+            infos = []
+        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
+            _checkpoints.save_state(checkpoint_manager, policy_state, data_loader, step)
+        batch = next(data_iter)
+    checkpoint_manager.wait_until_finished()
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="OpenPI PiperX Evo-RL-like value/policy training.")
+    parser = argparse.ArgumentParser(description="OpenPI PiperX Evo-RL value/inference/ACP policy training.")
     parser.add_argument("config_name")
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--exp-name", required=True)
-    parser.add_argument("--stage", choices=["value", "policy", "joint"], default="joint")
-    parser.add_argument("--actor-weight-mode", choices=["bc", "awr", "evorl", "iql-lite", "conservative"], default="evorl")
-    parser.add_argument(
-        "--advantage-source",
-        choices=["dataset", "target-minus-value", "positive-target-minus-value"],
-        default="dataset",
-    )
-    parser.add_argument("--advantage-temperature", type=float, default=0.35)
-    parser.add_argument("--max-actor-weight", type=float, default=8.0)
-    parser.add_argument("--min-actor-weight", type=float, default=0.0)
-    parser.add_argument("--value-loss-coef", type=float, default=1.0)
-    parser.add_argument("--actor-loss-coef", type=float, default=1.0)
-    parser.add_argument("--value-lr", type=float, default=1e-4)
-    parser.add_argument("--value-weight-decay", type=float, default=1e-4)
-    parser.add_argument("--value-hidden-dims", default="256,256")
-    parser.add_argument("--value-grad-clip-norm", type=float, default=1.0)
-    parser.add_argument("--no-indicator-gate", action="store_true")
-    parser.add_argument("--no-normalize-actor-weights", action="store_true")
-    parser.add_argument("--value-checkpoint", default=None)
+    parser.add_argument("--stage", choices=["value-train", "value-infer", "policy-train"], required=True)
+    parser.add_argument("--value-checkpoint", default=None, help="Value checkpoint dir/file for value-infer.")
     parser.add_argument("--training-mode", choices=["full", "lora", "action-expert-lora"], default="lora")
     parser.add_argument("--weight-loader-path", default=None)
     parser.add_argument("--assets-base-dir", default="./assets")
@@ -546,6 +938,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--wandb-enabled", action="store_true")
+    parser.add_argument("--num-bins", type=int, default=101)
+    parser.add_argument("--bin-min", type=float, default=-1.0)
+    parser.add_argument("--bin-max", type=float, default=0.0)
+    parser.add_argument("--c-fail-coef", type=float, default=1.0)
+    parser.add_argument("--default-success", choices=["success", "failure"], default="failure")
+    parser.add_argument("--n-step", type=int, default=50)
+    parser.add_argument("--positive-ratio", type=float, default=0.3)
+    parser.add_argument("--no-force-intervention-positive", action="store_true")
+    parser.add_argument("--value-lr", type=float, default=1e-4)
+    parser.add_argument("--value-weight-decay", type=float, default=1e-4)
+    parser.add_argument("--value-hidden-dims", default="512,512")
+    parser.add_argument("--value-grad-clip-norm", type=float, default=1.0)
+    parser.add_argument("--acp-dropout-prob", type=float, default=0.0)
+    parser.add_argument("--no-acp", action="store_true")
+    parser.add_argument("--policy-sample-weight-field", default=None)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
@@ -553,113 +960,45 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     config = _build_config(args)
-    config = dataclasses.replace(config, seed=args.seed)
-    rl_config = RLConfig(
+    value_config = ValueConfig(
         stage=args.stage,
-        actor_weight_mode=args.actor_weight_mode,
-        advantage_source=args.advantage_source,
-        advantage_temperature=args.advantage_temperature,
-        max_actor_weight=args.max_actor_weight,
-        min_actor_weight=args.min_actor_weight,
-        value_loss_coef=args.value_loss_coef,
-        actor_loss_coef=args.actor_loss_coef,
+        num_bins=args.num_bins,
+        bin_min=args.bin_min,
+        bin_max=args.bin_max,
+        c_fail_coef=args.c_fail_coef,
+        default_success=args.default_success,
+        n_step=args.n_step,
+        positive_ratio=args.positive_ratio,
+        force_intervention_positive=not args.no_force_intervention_positive,
         value_lr=args.value_lr,
         value_weight_decay=args.value_weight_decay,
         value_hidden_dims=_parse_hidden_dims(args.value_hidden_dims),
         value_grad_clip_norm=args.value_grad_clip_norm,
-        use_indicator_gate=not args.no_indicator_gate,
-        normalize_actor_weights=not args.no_normalize_actor_weights,
+        acp_enabled=not args.no_acp,
+        acp_dropout_prob=args.acp_dropout_prob,
+        policy_sample_weight_field=args.policy_sample_weight_field,
     )
-
     base_train.init_logging()
     logging.info("Running train_with_rl on: %s", platform.node())
-    logging.info("RL config: %s", rl_config)
+    logging.info("Value config: %s", value_config)
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(f"Batch size {config.batch_size} must be divisible by device count {jax.device_count()}.")
     if args.dry_run:
         print(config)
-        print(rl_config)
+        print(value_config)
         return
-
-    jax.config.update("jax_compilation_cache_dir", str(Path("~/.cache/jax").expanduser()))
-    rng = jax.random.key(config.seed)
-    train_rng, init_rng, value_rng = jax.random.split(rng, 3)
-    mesh = sharding.make_mesh(config.fsdp_devices)
-    data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
-    replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-
-    checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
-        config.checkpoint_dir,
-        keep_period=config.keep_period,
-        overwrite=config.overwrite,
-        resume=config.resume,
-    )
-    _init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
-
-    data_loader = create_rl_data_loader(config, sharding_=data_sharding, shuffle=True)
-    data_iter = iter(data_loader)
-    batch = next(data_iter)
-    logging.info("Initialized RL data loader:\n%s", training_utils.array_tree_to_info(batch))
-
-    policy_state, policy_state_sharding = base_train.init_train_state(config, init_rng, mesh, resume=resuming)
-    if resuming:
-        policy_state = _checkpoints.restore_state(checkpoint_manager, policy_state, data_loader)
-    value_params = init_value_params(value_rng, config.model.action_dim, rl_config.value_hidden_dims)
-    if args.value_checkpoint:
-        value_params = load_value_checkpoint(Path(args.value_checkpoint).expanduser(), value_params)
-    elif resuming:
-        value_dir = config.checkpoint_dir / "rl_value"
-        if value_dir.exists():
-            value_params = load_value_checkpoint(value_dir, value_params)
-    value_tx = create_value_tx(rl_config)
-    value_opt_state = value_tx.init(value_params)
-
-    jax.block_until_ready(policy_state)
-    logging.info("Initialized policy state:\n%s", training_utils.array_tree_to_info(policy_state.params))
-    logging.info("Initialized value head:\n%s", training_utils.array_tree_to_info(value_params))
-
-    ptrain_step = jax.jit(
-        functools.partial(train_with_rl_step, config, rl_config, value_tx),
-        in_shardings=(
-            replicated_sharding,
-            policy_state_sharding,
-            replicated_sharding,
-            replicated_sharding,
-            data_sharding,
-        ),
-        out_shardings=(policy_state_sharding, replicated_sharding, replicated_sharding, replicated_sharding),
-        donate_argnums=(1, 2, 3),
-    )
-
-    start_step = int(policy_state.step)
-    pbar = tqdm.tqdm(
-        range(start_step, config.num_train_steps),
-        initial=start_step,
-        total=config.num_train_steps,
-        dynamic_ncols=True,
-    )
-    infos = []
-    for step in pbar:
-        with sharding.set_mesh(mesh):
-            policy_state, value_params, value_opt_state, info = ptrain_step(
-                train_rng, policy_state, value_params, value_opt_state, batch
-            )
-        infos.append(info)
-        if step % config.log_interval == 0:
-            stacked_infos = common_utils.stack_forest(infos)
-            reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
-            info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
-            logging.info("Step %s: %s", step, info_str)
-            wandb.log(reduced_info, step=step)
-            infos = []
-        batch = next(data_iter)
-
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
-            _checkpoints.save_state(checkpoint_manager, policy_state, data_loader, step)
-            save_value_checkpoint(config.checkpoint_dir / "rl_value", step, value_params, rl_config)
-
-    logging.info("Waiting for checkpoint manager to finish")
-    checkpoint_manager.wait_until_finished()
+    if args.stage == "value-train":
+        wandb.init(mode="disabled") if not config.wandb_enabled else wandb.init(name=config.exp_name, config=dataclasses.asdict(config), project=config.project_name)
+        run_value_train(config, value_config)
+    elif args.stage == "value-infer":
+        if not args.value_checkpoint:
+            raise ValueError("--value-checkpoint is required for --stage value-infer.")
+        wandb.init(mode="disabled")
+        run_value_infer(config, value_config, args.value_checkpoint)
+    elif args.stage == "policy-train":
+        run_policy_train(config, value_config)
+    else:
+        raise ValueError(f"Unknown stage: {args.stage}")
 
 
 if __name__ == "__main__":
