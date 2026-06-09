@@ -72,7 +72,7 @@ PiperX 相关配置：
 
 - `pi05_piperx_single_lf`：单臂主从，7 维 state/action
 - `pi05_piperx_bimanual_lf`：双臂主从，14 维 state/action
-- `pi05_piperx_bimanual_fold_towel_20260527`：双臂折毛巾，14 维 state/action，`action_horizon=60`
+- `pi05_piperx_bimanual_swing_fold_towel_20260531`：双臂折毛巾，14 维 state/action，`action_horizon=60`
 
 折毛巾配置要点：
 
@@ -254,13 +254,13 @@ export HF_HOME=/root/data/my/piperx/hf_cache
 export HUGGINGFACE_HUB_CACHE=/root/data/my/piperx/hf_cache/hub
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
-.venv/bin/python scripts/compute_norm_stats.py   --config-name pi05_piperx_bimanual_fold_towel_20260527   --repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt
+.venv/bin/python scripts/compute_norm_stats.py   --config-name pi05_piperx_bimanual_swing_fold_towel_20260531   --repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt
 ```
 
 如果只想快速 smoke test，可加 `--max-frames`，但正式训练必须用全量数据重新计算：
 
 ```bash
-.venv/bin/python scripts/compute_norm_stats.py   --config-name pi05_piperx_bimanual_fold_towel_20260527   --repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt   --max-frames 20000
+.venv/bin/python scripts/compute_norm_stats.py   --config-name pi05_piperx_bimanual_swing_fold_towel_20260531   --repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt   --max-frames 20000
 ```
 
 训练时报下面错误时，说明 norm stats 路径或 repo_id 不一致：
@@ -290,7 +290,7 @@ mkdir -p /root/data/my/piperx/logs "$WANDB_DIR"
 EXP_NAME=swing_fold_towel_parts123456789_h60_bs256_workers8_50k_scratch_001
 LOG=/root/data/my/piperx/logs/${EXP_NAME}_$(date +%Y%m%d_%H%M%S).log
 
-nohup .venv/bin/python scripts/train.py pi05_piperx_bimanual_fold_towel_20260527   --exp-name "$EXP_NAME"   --overwrite   --data.repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt   --batch-size 256   --num-train-steps 50000   --fsdp-devices 8   --num-workers 8   --save-interval 2500   --keep-period 2500   --log-interval 10   --wandb-enabled   > "$LOG" 2>&1 &
+nohup .venv/bin/python scripts/train.py pi05_piperx_bimanual_swing_fold_towel_20260531   --exp-name "$EXP_NAME"   --overwrite   --data.repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt   --batch-size 256   --num-train-steps 50000   --fsdp-devices 8   --num-workers 8   --save-interval 2500   --keep-period 2500   --log-interval 10   --wandb-enabled   > "$LOG" 2>&1 &
 
 echo "pid=$!"
 echo "log=$LOG"
@@ -327,7 +327,7 @@ grep -niE 'error|traceback|exception|nan|out of memory|oom|failed' /root/data/my
 正常启动后，日志中应看到类似信息：
 
 ```text
-Loaded norm stats from .../assets/pi05_piperx_bimanual_fold_towel_20260527/<repo_id>
+Loaded norm stats from .../assets/pi05_piperx_bimanual_swing_fold_towel_20260531/<repo_id>
 Initialized data loader:
 [0].images['base_0_rgb']: (256, 224, 224, 3)@float32
 [0].images['left_wrist_0_rgb']: (256, 224, 224, 3)@float32
@@ -342,7 +342,7 @@ Step 100: grad_norm=..., loss=..., param_norm=...
 checkpoint：
 
 ```text
-/root/data/my/piperx/openpi/checkpoints/pi05_piperx_bimanual_fold_towel_20260527/<exp_name>/
+/root/data/my/piperx/openpi/checkpoints/pi05_piperx_bimanual_swing_fold_towel_20260531/<exp_name>/
 ```
 
 wandb offline：
@@ -367,7 +367,7 @@ cd /root/data/my/piperx/openpi
 EXP_NAME=swing_fold_towel_parts123456789_h60_bs256_workers8_50k_scratch_001
 LOG=/root/data/my/piperx/logs/${EXP_NAME}_resume_$(date +%Y%m%d_%H%M%S).log
 
-nohup .venv/bin/python scripts/train.py pi05_piperx_bimanual_fold_towel_20260527   --exp-name "$EXP_NAME"   --resume   --data.repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt   --batch-size 256   --num-train-steps 50000   --fsdp-devices 8   --num-workers 8   --save-interval 2500   --keep-period 2500   --log-interval 10   --wandb-enabled   > "$LOG" 2>&1 &
+nohup .venv/bin/python scripts/train.py pi05_piperx_bimanual_swing_fold_towel_20260531   --exp-name "$EXP_NAME"   --resume   --data.repo-id ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt   --batch-size 256   --num-train-steps 50000   --fsdp-devices 8   --num-workers 8   --save-interval 2500   --keep-period 2500   --log-interval 10   --wandb-enabled   > "$LOG" 2>&1 &
 ```
 
 ## 15. 部署前 policy server 检查
@@ -377,7 +377,7 @@ nohup .venv/bin/python scripts/train.py pi05_piperx_bimanual_fold_towel_20260527
 ```bash
 cd /root/data/my/piperx/openpi
 
-.venv/bin/python scripts/serve_policy.py policy:checkpoint   --policy.config=pi05_piperx_bimanual_fold_towel_20260527   --policy.dir=checkpoints/pi05_piperx_bimanual_fold_towel_20260527/<exp_name>/<step>   --port=8000   --default-prompt="fold the towel"
+.venv/bin/python scripts/serve_policy.py policy:checkpoint   --policy.config=pi05_piperx_bimanual_swing_fold_towel_20260531   --policy.dir=checkpoints/pi05_piperx_bimanual_swing_fold_towel_20260531/<exp_name>/<step>   --port=8000   --default-prompt="fold the towel"
 ```
 
 机器人端部署时，需要保证实时输入与训练字段一致：

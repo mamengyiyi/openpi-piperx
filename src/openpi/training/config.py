@@ -887,10 +887,10 @@ _CONFIGS = [
         wandb_enabled=True,
     ),
     TrainConfig(
-        name="pi05_piperx_bimanual_fold_towel_20260527",
+        name="pi05_piperx_bimanual_swing_fold_towel_20260531",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=60, discrete_state_input=True),
         data=LeRobotPiperXDataConfig(
-            repo_id="ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456_rebuilt",
+            repo_id="ruio248/swing_fold_towel_20260531_my_merged_v21_parts123456789_rebuilt",
             action_dim=14,
             has_left_wrist=True,
             has_right_wrist=True,

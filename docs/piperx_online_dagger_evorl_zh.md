@@ -59,18 +59,18 @@ export HF_LEROBOT_HOME=/root/data/my/piperx/lerobot_datasets
 
 ```bash
 .venv/bin/python scripts/compute_norm_stats.py \
-  --config-name pi05_piperx_bimanual_fold_towel_20260527 \
+  --config-name pi05_piperx_bimanual_swing_fold_towel_20260531 \
   --repo-id ruio248/fold_towel_online_round01
 ```
 
 5. 训练 value model：
 
 ```bash
-.venv/bin/python scripts/train_with_rl.py pi05_piperx_bimanual_fold_towel_20260527 \
+.venv/bin/python scripts/train_with_rl.py pi05_piperx_bimanual_swing_fold_towel_20260531 \
   --repo-id ruio248/fold_towel_online_round01 \
   --exp-name fold_towel_round01_value \
   --stage value-train \
-  --training-mode lora \
+  --training-mode full \
   --batch-size 256 \
   --num-train-steps 8000 \
   --fsdp-devices 8 \
@@ -83,11 +83,12 @@ export HF_LEROBOT_HOME=/root/data/my/piperx/lerobot_datasets
 6. 用 value model 推理并回填 advantage/indicator：
 
 ```bash
-.venv/bin/python scripts/train_with_rl.py pi05_piperx_bimanual_fold_towel_20260527 \
+.venv/bin/python scripts/train_with_rl.py pi05_piperx_bimanual_swing_fold_towel_20260531 \
   --repo-id ruio248/fold_towel_online_round01 \
   --exp-name fold_towel_round01_value_infer \
   --stage value-infer \
-  --value-checkpoint ./checkpoints/pi05_piperx_bimanual_fold_towel_20260527/fold_towel_round01_value/value_model \
+  --training-mode full \
+  --value-checkpoint ./checkpoints/pi05_piperx_bimanual_swing_fold_towel_20260531/fold_towel_round01_value/value_model \
   --batch-size 256 \
   --fsdp-devices 8 \
   --num-workers 8
@@ -96,7 +97,7 @@ export HF_LEROBOT_HOME=/root/data/my/piperx/lerobot_datasets
 7. 用 ACP 训练 policy：
 
 ```bash
-.venv/bin/python scripts/train_with_rl.py pi05_piperx_bimanual_fold_towel_20260527 \
+.venv/bin/python scripts/train_with_rl.py pi05_piperx_bimanual_swing_fold_towel_20260531 \
   --repo-id ruio248/fold_towel_online_round01 \
   --exp-name fold_towel_round01_policy_acp \
   --stage policy-train \
