@@ -659,7 +659,7 @@ def _episode_stats(df: pd.DataFrame, feature_keys: Sequence[str]) -> dict[str, A
             "max": values.max(axis=0).tolist(),
             "mean": values.mean(axis=0).tolist(),
             "std": values.std(axis=0).tolist(),
-            "count": [int(values.shape[0])] * int(values.shape[1]),
+            "count": [int(values.shape[0])],
         }
     return stats
 
